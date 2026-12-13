@@ -13,7 +13,7 @@ media/
 .Python
 pip-log.txt
 pip-delete-this-directory.txt
-
+.setenv.bat/
 # ===========================
 # Virtual Environment
 # ===========================
