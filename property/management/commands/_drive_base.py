@@ -64,9 +64,22 @@ REQUIRED SETUP
           (looks like xxx@yyy.iam.gserviceaccount.com) — Viewer access
           is enough. Do this for the parent folder and it cascades to
           every developer subfolder.
-       d. Point the command at the key, either:
+       d. Point the command at the key — two ways, pick based on where
+          you're running this:
+
+          LOCAL MACHINE (the key file actually sits on this disk):
               export GOOGLE_DRIVE_SERVICE_ACCOUNT_FILE=/path/to/key.json
           or  python manage.py import_zylus --service-account-file /path/to/key.json
+
+          RAILWAY / RENDER / any host with an ephemeral filesystem (the
+          key file does NOT live on that machine, and anything you put
+          there by hand vanishes on the next redeploy anyway):
+          paste the ENTIRE contents of the downloaded .json key file —
+          the whole thing, braces included — as the value of an
+          environment variable named GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON
+          in that platform's dashboard (Railway: your service → Variables
+          tab → New Variable). The code below checks this first, before
+          falling back to the file-path method above.
 
 4. OPTIONAL — Google Custom Search, for the "make a google search"
    enrichment step (fills in city/area and a short description from
@@ -93,7 +106,9 @@ REQUIRED SETUP
        a. GROQ_API_KEY — free, no card required.
               Get one at https://console.groq.com/keys
               export GROQ_API_KEY=gsk_xxxx
-              export GROQ_MODEL=llama-3.3-70b-versatile   (optional, default)
+              export GROQ_MODEL=openai/gpt-oss-120b   (optional, default — Groq's
+                  hosted model catalog rotates; if this 404s later, check
+                  https://api.groq.com/openai/v1/models for a current name)
 
        b. GEMINI_API_KEY — also free tier.
               Get one at https://aistudio.google.com/apikey
@@ -135,6 +150,7 @@ ALWAYS run --dry-run first and skim the output before importing for
 real. Treat the parsed fields as a first draft, not ground truth.
 """
 
+import json
 import os
 import re
 import time
@@ -381,7 +397,16 @@ class DriveDeveloperImportCommand(BaseCommand):
 
     def _get_drive_service(self, service_account_file: str):
         """Returns an authenticated requests.Session (not a googleapiclient
-        Resource) — every Drive call below hits the REST API with it directly."""
+        Resource) — every Drive call below hits the REST API with it directly.
+
+        Two ways to supply credentials, checked in this order:
+          1. GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON — the full JSON key content as
+             a single env var value. Use this on Railway/Render/any host
+             whose filesystem doesn't persist between deploys.
+          2. A file path — GOOGLE_DRIVE_SERVICE_ACCOUNT_FILE env var or
+             --service-account-file. Use this when the key actually sits on
+             the disk the command runs on (e.g. your own machine).
+        """
         try:
             from google.oauth2 import service_account
             from google.auth.transport.requests import AuthorizedSession
@@ -391,17 +416,35 @@ class DriveDeveloperImportCommand(BaseCommand):
                 '  pip install google-auth requests'
             ) from exc
 
+        scopes = ['https://www.googleapis.com/auth/drive.readonly']
+
+        raw_json = os.environ.get('GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON', '')
+        if raw_json:
+            try:
+                info = json.loads(raw_json)
+            except json.JSONDecodeError as exc:
+                raise CommandError(
+                    'GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON is set but is not '
+                    f'valid JSON ({exc}). Paste the full, unmodified contents '
+                    'of the key file as the variable value — braces included.'
+                ) from exc
+            creds = service_account.Credentials.from_service_account_info(info, scopes=scopes)
+            return AuthorizedSession(creds)
+
         if not service_account_file or not os.path.exists(service_account_file):
             raise CommandError(
-                'Google Drive service-account JSON key not found.\n'
-                'Pass --service-account-file /path/to/key.json or set the\n'
-                'GOOGLE_DRIVE_SERVICE_ACCOUNT_FILE environment variable.\n'
+                'Google Drive credentials not found.\n'
+                'On a host with an ephemeral filesystem (Railway, Render, etc.) '
+                'set GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON to the full contents of '
+                'your key file in that platform\'s dashboard.\n'
+                'On a machine where the key file actually exists on disk, '
+                'pass --service-account-file /path/to/key.json or set '
+                'GOOGLE_DRIVE_SERVICE_ACCOUNT_FILE instead.\n'
                 'See the setup instructions at the top of _drive_base.py.'
             )
 
         creds = service_account.Credentials.from_service_account_file(
-            service_account_file,
-            scopes=['https://www.googleapis.com/auth/drive.readonly'],
+            service_account_file, scopes=scopes,
         )
         return AuthorizedSession(creds)
 

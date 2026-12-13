@@ -230,3 +230,5 @@ temp/
 # ===========================
 # Example: uploads/
 # Example: backups/
+setenv.bat
+.env
