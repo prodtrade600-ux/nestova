@@ -150,6 +150,7 @@ ALWAYS run --dry-run first and skim the output before importing for
 real. Treat the parsed fields as a first draft, not ground truth.
 """
 
+import base64
 import json
 import os
 import re
@@ -729,6 +730,35 @@ class DriveDeveloperImportCommand(BaseCommand):
     # Swap this to your exact site color if it differs.
     CKEDITOR_TEXT_COLOR = '#f1f1f1'
 
+    def _post_with_retry(self, url: str, **kwargs) -> requests.Response:
+        """
+        requests.post with one extra behavior: on a 429 (rate limited), wait
+        and retry instead of giving up immediately. Honors the provider's
+        own Retry-After header when it sends one (Groq/Gemini/Anthropic all
+        sometimes do), otherwise backs off 5s, 10s, 20s. Up to 3 attempts
+        total, then returns whatever the last response was (still a 429 if
+        the provider kept refusing) — the caller's existing raise_for_status
+        reports that as it already did before this helper existed.
+        """
+        wait = 5
+        resp = requests.post(url, **kwargs)
+        for attempt in range(2):
+            if resp.status_code != 429:
+                return resp
+            retry_after = resp.headers.get('Retry-After')
+            if retry_after:
+                try:
+                    wait = max(wait, float(retry_after))
+                except ValueError:
+                    pass
+            self.stdout.write(self.style.WARNING(
+                f'    ↳ ⚠ rate limited (429) — waiting {wait:.0f}s before retry {attempt + 1}/2…'
+            ))
+            time.sleep(wait)
+            wait *= 2
+            resp = requests.post(url, **kwargs)
+        return resp
+
     def _call_groq(self, prompt: str) -> Optional[str]:
         """Free tier, no card required — https://console.groq.com/keys"""
         api_key = os.environ.get('GROQ_API_KEY', '')
@@ -736,7 +766,7 @@ class DriveDeveloperImportCommand(BaseCommand):
             return None
         model = os.environ.get('GROQ_MODEL', 'openai/gpt-oss-120b')
         try:
-            resp = requests.post(
+            resp = self._post_with_retry(
                 'https://api.groq.com/openai/v1/chat/completions',
                 headers={'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json'},
                 json={
@@ -768,7 +798,7 @@ class DriveDeveloperImportCommand(BaseCommand):
             return None
         model = os.environ.get('GEMINI_MODEL', 'gemini-3.5-flash')
         try:
-            resp = requests.post(
+            resp = self._post_with_retry(
                 f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',
                 headers={'x-goog-api-key': api_key, 'Content-Type': 'application/json'},
                 json={'contents': [{'parts': [{'text': prompt}]}]},
@@ -787,7 +817,7 @@ class DriveDeveloperImportCommand(BaseCommand):
             return None
         model = os.environ.get('ANTHROPIC_MODEL', 'claude-sonnet-5')
         try:
-            resp = requests.post(
+            resp = self._post_with_retry(
                 'https://api.anthropic.com/v1/messages',
                 headers={
                     'x-api-key': api_key,
@@ -820,6 +850,201 @@ class DriveDeveloperImportCommand(BaseCommand):
             if text:
                 return text
         return None
+
+    # A raw image this big (before base64, which inflates size ~33%) risks
+    # tripping a provider's per-request payload limit — skip the vision call
+    # rather than let it fail with a confusing error.
+    MAX_VISION_IMAGE_BYTES = 10 * 1024 * 1024
+
+    def _call_groq_vision(self, prompt: str, image_b64: str, mime_type: str) -> Optional[str]:
+        """Same free Groq account as _call_groq, but their vision-capable
+        model — check https://console.groq.com/docs/vision if this 404s,
+        since Groq's vision model lineup also rotates."""
+        api_key = os.environ.get('GROQ_API_KEY', '')
+        if not api_key:
+            return None
+        model = os.environ.get('GROQ_VISION_MODEL', 'qwen/qwen3.8-27b')
+        try:
+            resp = self._post_with_retry(
+                'https://api.groq.com/openai/v1/chat/completions',
+                headers={'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json'},
+                json={
+                    'model': model,
+                    'messages': [{
+                        'role': 'user',
+                        'content': [
+                            {'type': 'text', 'text': prompt},
+                            {'type': 'image_url', 'image_url': {
+                                'url': f'data:{mime_type};base64,{image_b64}'
+                            }},
+                        ],
+                    }],
+                    'max_tokens': 800,
+                },
+                timeout=60,
+            )
+            resp.raise_for_status()
+            return resp.json()['choices'][0]['message']['content'].strip()
+        except Exception as exc:
+            hint = ''
+            if '404' in str(exc):
+                hint = ' — check https://console.groq.com/docs/vision for the current vision model name'
+            self.stdout.write(self.style.WARNING(
+                f'    ↳ ⚠ Groq vision call skipped: {exc}{hint}'
+            ))
+            return None
+
+    def _call_gemini_vision(self, prompt: str, image_b64: str, mime_type: str) -> Optional[str]:
+        """Gemini models are natively multimodal — same model/key as _call_gemini."""
+        api_key = os.environ.get('GEMINI_API_KEY', '')
+        if not api_key:
+            return None
+        model = os.environ.get('GEMINI_MODEL', 'gemini-3.5-flash')
+        try:
+            resp = self._post_with_retry(
+                f'https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent',
+                headers={'x-goog-api-key': api_key, 'Content-Type': 'application/json'},
+                json={'contents': [{'parts': [
+                    {'text': prompt},
+                    {'inline_data': {'mime_type': mime_type, 'data': image_b64}},
+                ]}]},
+                timeout=60,
+            )
+            resp.raise_for_status()
+            return resp.json()['candidates'][0]['content']['parts'][0]['text'].strip()
+        except Exception as exc:
+            self.stdout.write(self.style.WARNING(f'    ↳ ⚠ Gemini vision call skipped: {exc}'))
+            return None
+
+    def _call_anthropic_vision(self, prompt: str, image_b64: str, mime_type: str) -> Optional[str]:
+        """Claude models accept image content blocks — same key as _call_anthropic."""
+        api_key = os.environ.get('ANTHROPIC_API_KEY', '')
+        if not api_key:
+            return None
+        model = os.environ.get('ANTHROPIC_MODEL', 'claude-sonnet-5')
+        try:
+            resp = self._post_with_retry(
+                'https://api.anthropic.com/v1/messages',
+                headers={
+                    'x-api-key': api_key,
+                    'anthropic-version': '2023-06-01',
+                    'content-type': 'application/json',
+                },
+                json={
+                    'model': model,
+                    'max_tokens': 800,
+                    'messages': [{
+                        'role': 'user',
+                        'content': [
+                            {'type': 'image', 'source': {
+                                'type': 'base64', 'media_type': mime_type, 'data': image_b64,
+                            }},
+                            {'type': 'text', 'text': prompt},
+                        ],
+                    }],
+                },
+                timeout=60,
+            )
+            resp.raise_for_status()
+            blocks = resp.json().get('content', [])
+            return ''.join(b.get('text', '') for b in blocks if b.get('type') == 'text').strip()
+        except Exception as exc:
+            self.stdout.write(self.style.WARNING(f'    ↳ ⚠ Anthropic vision call skipped: {exc}'))
+            return None
+
+    def _call_vision_llm(self, prompt: str, image_bytes: bytes, mime_type: str) -> Optional[str]:
+        """Same free-first-then-paid order as _call_llm, but the image-capable versions."""
+        if len(image_bytes) > self.MAX_VISION_IMAGE_BYTES:
+            self.stdout.write(self.style.WARNING(
+                f'    ↳ ⚠ image too large for vision call ({len(image_bytes):,} bytes) — skipped'
+            ))
+            return None
+        image_b64 = base64.b64encode(image_bytes).decode('ascii')
+        for call in (self._call_groq_vision, self._call_gemini_vision, self._call_anthropic_vision):
+            text = call(prompt, image_b64, mime_type)
+            if text:
+                return text
+        return None
+
+    def _generate_title_and_description(
+        self, image_bytes: bytes, mime_type: str, city_hint: str, state_hint: str,
+        parsed: dict, search_snippets: list,
+    ) -> tuple:
+        """
+        Has a vision-capable LLM look at the actual flyer image (not just
+        OCR'd text) and return BOTH a clean, SEO-styled title and a detailed
+        description in one call. This is what fixes titles that fell back to
+        the raw Drive filename ("WhatsApp Image 2026-...jpeg") — the model
+        reads the estate name directly off the image instead of relying on
+        OCR+regex, which is far more failure-prone on stylised flyers.
+        Returns (title_or_None, description_or_None); either half can come
+        back None independently if the model's response didn't parse cleanly.
+        """
+        if parsed['multi_unit']:
+            price_line = (
+                f"Multiple unit sizes/prices advertised on this flyer: "
+                f"{', '.join(f'₦{p:,.0f}' for p in parsed['prices_ngn'])} "
+                f"(mention as available in multiple options/sizes, don't "
+                f"state one single price as definitive)"
+            )
+        elif parsed['price'] and parsed['original_price']:
+            price_line = f"₦{parsed['price']:,.0f} promo price (was ₦{parsed['original_price']:,.0f})"
+        elif parsed['price']:
+            price_line = f"₦{parsed['price']:,.0f}"
+        else:
+            price_line = 'not confidently detected yet — read it off the image if visible'
+
+        size_bits = []
+        if parsed['square_meters']:
+            size_bits.append(f"{parsed['square_meters']} sqm plot")
+        if parsed['bedrooms']:
+            size_bits.append(f"{parsed['bedrooms']} bedroom(s)")
+        if parsed['bathrooms']:
+            size_bits.append(f"{parsed['bathrooms']} bathroom(s)")
+        size_line = ', '.join(size_bits) or 'read it off the image if shown'
+
+        context_block = '\n'.join(f'- {s}' for s in search_snippets) if search_snippets else '(none found)'
+
+        prompt = f"""You are writing a property listing title and description for Nestova Property, a Nigerian real estate marketplace (nestovaproperty.com). Look carefully at the attached property flyer image and read the actual estate/property name, size, price and any other details directly off it.
+
+KNOWN FACTS SO FAR (treat as reliable, but the image itself is the primary source — correct these if the image clearly shows something different):
+- Developer: {self.DEVELOPER_NAME}
+- Likely location: {city_hint}, {state_hint}, Nigeria
+- Size/layout detected so far: {size_line}
+- Price detected so far: {price_line}
+
+BACKGROUND SEARCH CONTEXT — for flavor only, do not copy wording, do not treat as confirmed fact about this exact property:
+{context_block}
+
+TASKS:
+1. TITLE — specific, SEO-styled, in this house format: "[Bedroom count/type if applicable] [Property Type] for Sale in [City], [State] – [Estate/Property Name]" (e.g. "Luxury 2 & 3 Bedroom Terrace Duplex + BQ for Sale in Ajah, Lagos – The Ambiance II"; drop the bedroom part for bare land/plots). Read the real estate/property name off the image — NEVER use a generic phrase, a filename, or the words "WhatsApp" or "Image".
+2. DESCRIPTION — 150-250 words, plain HTML using only <p> tags (no markdown, no headings/lists). Work in SEO phrases naturally (e.g. "for sale in {city_hint}"). Persuasive, professional tone for a Nigerian real estate buyer/investor. End with a short call to action. Do not invent a street address or legal/amenity claims not shown on the flyer or given above.
+
+Respond in EXACTLY this format and nothing else:
+TITLE: <the title, one line, no quotes>
+===DESCRIPTION===
+<the HTML paragraphs>"""
+
+        raw = self._call_vision_llm(prompt, image_bytes, mime_type)
+        if not raw:
+            return None, None
+
+        raw = re.sub(r'^```(?:\w+)?\s*|\s*```\s*$', '', raw.strip())
+        m = re.search(r'TITLE:\s*(.+?)\s*={3,}\s*DESCRIPTION\s*={3,}\s*(.*)', raw, re.DOTALL | re.IGNORECASE)
+        if not m:
+            # Model didn't follow the format — treat it all as description,
+            # let the caller's own fallback logic handle the title.
+            return None, (raw.strip() or None)
+
+        title = m.group(1).strip().strip('"').strip()
+        if not title or 'whatsapp' in title.lower() or 'image' in title.lower()[:20]:
+            title = None  # safety net — never let the junk pattern through
+
+        description = m.group(2).strip()
+        description = re.sub(r'^```(?:html)?\s*|\s*```\s*$', '', description)
+        description = re.sub(r'<p(?![^>]*style=)', f'<p style="color:{self.CKEDITOR_TEXT_COLOR};"', description)
+
+        return title, (description or None)
 
     def _generate_seo_description(
         self, title: str, city_name: str, state_name: str,
@@ -963,14 +1188,34 @@ Write a detailed, SEO-optimized property description, 150-250 words, as plain HT
                 return 'exists'
 
         image_bytes = self._download_drive_file(service, file_id)
+        mime_type = file_meta.get('mimeType', 'image/jpeg')
         ocr_text = self._ocr_image(image_bytes)
         parsed = self._parse_flyer_text(ocr_text)
 
         brand = self.DEVELOPER_NAME.split()[0]
-        title = parsed['title'] or file_name
-        if brand.upper() not in title.upper():
-            title = f'{brand} {title}'.strip()
-        title = title[:200]
+        fallback_title = parsed['title'] or file_name
+        if brand.upper() not in fallback_title.upper():
+            fallback_title = f'{brand} {fallback_title}'.strip()
+        fallback_title = fallback_title[:200]
+
+        # ── Vision pass: have the LLM look at the actual flyer image for a
+        #    clean, SEO-styled title (this is what fixes titles falling back
+        #    to the raw Drive filename, e.g. "WhatsApp Image 2026-...jpeg")
+        #    plus a full description, in one call. Runs even in --dry-run so
+        #    you can preview the fixed titles before committing anything. ──
+        vision_title = vision_description = None
+        if not self.skip_description:
+            vision_title, vision_description = self._generate_title_and_description(
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+                city_hint=self.DEFAULT_CITY_NAME,
+                state_hint=self.DEFAULT_STATE_NAME,
+                parsed=parsed,
+                search_snippets=[],  # web search runs later, real-import only — see below
+            )
+            time.sleep(0.3)
+
+        title = (vision_title or fallback_title)[:200]
 
         if self.dry_run:
             price_display = f'₦{parsed["price"]:,.0f}' if parsed['price'] else 'Price TBD'
@@ -978,6 +1223,9 @@ Write a detailed, SEO-optimized property description, 150-250 words, as plain HT
                 f'    ↳ "{title[:50]}" | {price_display} | '
                 f'{parsed["bedrooms"]}bd | {parsed["square_meters"] or "?"}sqm'
             )
+            if vision_description:
+                preview = re.sub('<[^>]+>', '', vision_description)[:100]
+                self.stdout.write(f'       📝 AI description preview: {preview}...')
             if parsed['multi_unit']:
                 self.stdout.write(self.style.WARNING(
                     f'       ⚠ looks like a multi-unit flyer (prices found: '
@@ -1028,7 +1276,14 @@ Write a detailed, SEO-optimized property description, 150-250 words, as plain HT
             )
         description = ' '.join(fallback_parts) or f'{title} — imported from developer flyer.'
 
-        if not self.skip_description:
+        if vision_description:
+            # Already generated above, from the actual flyer image — this is
+            # the preferred path and needs no further API calls.
+            description = vision_description
+        elif not self.skip_description:
+            # Vision call failed/unavailable but descriptions are still
+            # wanted — fall back to the text-only (OCR facts + search
+            # snippets) version rather than leaving the plain one-liner.
             generated = self._generate_seo_description(
                 title=title,
                 city_name=city.name,
