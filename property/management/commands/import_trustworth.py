@@ -19,8 +19,8 @@ class Command(DriveDeveloperImportCommand):
 
     DEVELOPER_NAME = None  # TODO: confirm full legal/trading name
     DRIVE_FOLDER_ID = '1cPch7XYggEBvzlQSNZ94A4mcU97ChI7q'
-    WEBSITE = ''           # TODO
-    HEADQUARTERS = ''      # TODO
-    TAGLINE = ''
-    DEFAULT_STATE_NAME = None  # TODO: e.g. 'Lagos' / 'FCT' / 'Rivers'
-    DEFAULT_CITY_NAME = None   # TODO
+    WEBSITE = 'https://trustworthhomes.com/'           # TODO
+    HEADQUARTERS = 'Lagos'      # TODO
+    TAGLINE = 'Trustworthy Property Solutions'
+    DEFAULT_STATE_NAME = 'Lagos'  # TODO: e.g. 'Lagos' / 'FCT' / 'Rivers'
+    DEFAULT_CITY_NAME = 'Lagos'   # TODO
