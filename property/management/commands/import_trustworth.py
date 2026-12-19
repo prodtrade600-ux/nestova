@@ -17,7 +17,7 @@ from ._drive_base import DriveDeveloperImportCommand
 class Command(DriveDeveloperImportCommand):
     help = 'Import Trustworth Homes property flyers from Google Drive'
 
-    DEVELOPER_NAME = None  # TODO: confirm full legal/trading name
+    DEVELOPER_NAME = "TrustWorth Homes And Property"  # TODO: confirm full legal/trading name
     DRIVE_FOLDER_ID = '1cPch7XYggEBvzlQSNZ94A4mcU97ChI7q'
     WEBSITE = 'https://trustworthhomes.com/'           # TODO
     HEADQUARTERS = 'Lagos'      # TODO
